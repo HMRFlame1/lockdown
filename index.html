@@ -4237,9 +4237,13 @@ const Game = {
     // ========== EVIDENCE ==========
     renderEvidence() {
         const list = document.getElementById("case-list");
-        const cases = this.state.cases;
+        const cases = this.state.cases.filter(c => c.status !== "closed");
         if (cases.length === 0) {
-            list.innerHTML = `<div class="no-alerts" style="padding:1.5rem">No case files yet. Book prisoners to open cases.</div>`;
+            list.innerHTML = `<div class="no-alerts" style="padding:1.5rem">No active case files. Book prisoners to open cases, or all previous cases have been closed.</div>`;
+            // Clear detail if no cases
+            const detail = document.getElementById("case-detail");
+            if (detail) detail.innerHTML = `<div class="no-alerts" style="padding:2rem"><div class="empty-icon">📁</div>Select a case or open a new one by booking.</div>`;
+            this.selectedCase = null;
             return;
         }
         list.innerHTML = cases.map(c => {
@@ -4310,6 +4314,7 @@ const Game = {
         }
         document.getElementById("btn-close-case").onclick = () => {
             c.status = "closed";
+            this.selectedCase = null;
             this.addLog(`Case against ${c.prisonerName} closed without conviction.`);
             this.toast("Case closed.", "warning");
             this.renderEvidence();
@@ -4333,6 +4338,7 @@ const Game = {
             this.toast("Not guilty. Case lost.", "danger");
         }
         c.status = "closed";
+        this.selectedCase = null;
         // Possibly release prisoner if sentence short or lost
         const p = this.state.prisoners.find(pr => pr.id === c.prisonerId);
         if (p && (!won || p.daysServed >= p.sentenceDays * 0.8)) {
@@ -4382,6 +4388,10 @@ const Game = {
             return;
         }
         const role = GAME_DATA.staffRoles.find(r => r.id === roleId);
+        if (!role) {
+            this.toast("Invalid role selected.", "danger");
+            return;
+        }
         if (this.state.budget < role.baseCost) {
             this.toast("Insufficient budget.", "warning");
             return;
@@ -4398,13 +4408,22 @@ const Game = {
     fireStaff(id) {
         const s = this.state.staff.find(x => x.id === id);
         if (!s) return;
-        if (!confirm(`Fire ${s.name}?`)) return;
-        this.state.staff = this.state.staff.filter(x => x.id !== id);
-        this.state.staff.forEach(st => st.morale = Math.max(0, st.morale - 5));
-        this.addLog(`Terminated ${s.name}.`);
-        this.toast("Staff member fired.", "warning");
-        this.renderStaff();
-        this.updateHUD();
+        this.openModal("CONFIRM TERMINATION", `
+            <p style="font-size:1.05rem;margin-bottom:0.8rem">Are you sure you want to fire <strong>${s.name}</strong> (${s.role.name})?</p>
+            <p style="color:var(--text-dim);font-size:0.9rem">This will reduce remaining staff morale by 5. The position can be re-hired later if budget and slots allow.</p>
+            <p style="color:var(--warning);margin-top:0.8rem;font-size:0.9rem">Salary savings: $${s.salary}/cycle</p>
+        `, [
+            { text: "CANCEL", class: "btn-secondary", action: () => this.closeModal() },
+            { text: "CONFIRM FIRE", class: "btn-danger", action: () => {
+                this.closeModal();
+                this.state.staff = this.state.staff.filter(x => x.id !== id);
+                this.state.staff.forEach(st => st.morale = Math.max(0, st.morale - 5));
+                this.addLog(`Terminated ${s.name}.`);
+                this.toast("Staff member fired.", "warning");
+                this.renderStaff();
+                this.updateHUD();
+            }}
+        ]);
     },
 
     // ========== UPGRADES ==========
@@ -5227,27 +5246,29 @@ Game.getFleetBonus = function(type) {
 })();
 
 // Enhance rollEvents to use more extra events and force modal for critical + fleet related
-// (moved to IIFE)
-Game.rollEvents = function() {
-    // Higher chance of vehicle/escape events if you have fleet or many prisoners
-    const extraChance = (this.state.fleet && this.state.fleet.length > 2) ? 0.15 : 0.08;
-    if (Math.random() < extraChance && GAME_DATA.extraEvents) {
-        const template = randFrom(GAME_DATA.extraEvents);
-        const ev = JSON.parse(JSON.stringify(template));
-        // Fill placeholders if any
-        const blocks = ["A", "B", "C", "D"].filter(b => this.state.cells.some(c => c.block === b));
-        const block = randFrom(blocks.length ? blocks : ["A"]);
-        ev.desc = ev.desc.replace(/{block}/g, block);
-        if (this.state.events.length < 5) {
-            this.state.events.push(ev);
-            this.toast(`NEW ALERT: ${ev.title}`, "danger");
-            this.updateBadges();
-            if (ev.severity === "critical") this.showEventPopup(ev);
-            return;
+(function() {
+    const _prevRollEvents = Game.rollEvents;
+    Game.rollEvents = function() {
+        // Higher chance of vehicle/escape events if you have fleet or many prisoners
+        const extraChance = (this.state.fleet && this.state.fleet.length > 2) ? 0.15 : 0.08;
+        if (Math.random() < extraChance && GAME_DATA.extraEvents) {
+            const template = randFrom(GAME_DATA.extraEvents);
+            const ev = JSON.parse(JSON.stringify(template));
+            // Fill placeholders if any
+            const blocks = ["A", "B", "C", "D"].filter(b => this.state.cells.some(c => c.block === b));
+            const block = randFrom(blocks.length ? blocks : ["A"]);
+            ev.desc = ev.desc.replace(/{block}/g, block);
+            if (this.state.events.length < 5) {
+                this.state.events.push(ev);
+                this.toast(`NEW ALERT: ${ev.title}`, "danger");
+                this.updateBadges();
+                if (ev.severity === "critical") this.showEventPopup(ev);
+                return;
+            }
         }
-    }
-    originalRollEvents.call(this);
-};
+        if (typeof _prevRollEvents === "function") _prevRollEvents.call(this);
+    };
+})();
 
 // Maintenance cost on day start
 (function() {
@@ -5932,18 +5953,6 @@ console.log("Advanced Murder Investigation system loaded — intricate, hard, hi
         }
     }
 }; })(); // updateBadges override
-Game.updateBadges = function() {
-    originalUpdateBadges.call(this);
-    const badge = document.getElementById("badge-homicide");
-    if (badge) {
-        if (this.activeInvestigation && this.activeInvestigation.phase !== "closed") {
-            badge.style.display = "inline";
-            badge.textContent = "!";
-        } else {
-            badge.style.display = "none";
-        }
-    }
-};
 
 </script>
 </body>
